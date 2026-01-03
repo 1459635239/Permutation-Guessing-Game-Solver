@@ -24,9 +24,68 @@ class EntropySolver:
             self.candidates = None 
             self.history = [] 
             self.current_sample = [] 
-            self.candidates = None 
-            self.history = [] 
-            self.current_sample = [] 
+            self.last_guess_was_random = False # Flag for matrix update logic
+            # Probability Matrix: M x (M+1). Rows are positions 0..M-1. Cols are values 1..M.
+            # Initialize with uniform probability 1/M.
+            # Using M+1 columns so we can index by value 1..M directly. Col 0 is unused.
+            initial_prob = 1.0 / M
+            self.probability_matrix = [[initial_prob] * (M + 1) for _ in range(M)]
+
+    def update_probability_matrix(self, guess, feedback):
+        """
+        Update the probability matrix based on the guess and feedback.
+        Heuristic Update:
+        - If feedback is K, Probability that guess[i] is correct is roughly K/M.
+        - Probability that guess[i] is NOT correct is roughly (M-K)/M.
+        """
+        # Avoid division by zero if M=1 (trivial)
+        if self.M <= 1: 
+            return
+
+        prob_correct = feedback / self.M
+        prob_incorrect = (1.0 - prob_correct)
+        
+        # User Rule: "If feedback=2, prob(pos_i=val) becomes 2/5".
+        # "other elements prob becomes 3/5 * 1/(M-1)".
+        # And then Multiply with old and Normalize.
+        
+        updates = [] # Store row updates to apply them
+        
+        for i in range(self.M):
+            val_guessed = guess[i]
+            
+            # Construct the Update Vector/Likelihood for this position
+            likelihood = [0.0] * (self.M + 1)
+            
+            for v in range(1, self.M + 1):
+                if v == val_guessed:
+                    likelihood[v] = prob_correct
+                else:
+                    likelihood[v] = prob_incorrect / (self.M - 1)
+            
+            updates.append(likelihood)
+            
+        # Apply updates
+        for i in range(self.M):
+            row = self.probability_matrix[i]
+            likelihood = updates[i]
+            
+            # Multiply
+            new_row = [0.0] * (self.M + 1)
+            total_prob = 0.0
+            for v in range(1, self.M + 1):
+                new_row[v] = row[v] * likelihood[v]
+                total_prob += new_row[v]
+            
+            # Normalize
+            if total_prob > 0:
+                for v in range(1, self.M + 1):
+                    self.probability_matrix[i][v] = new_row[v] / total_prob
+            else:
+                assert False, "Warning: Total probability is zero. Resetting row."
+                # Should not happen unless inconsistent, reset to uniform?
+                for v in range(1, self.M + 1):
+                    self.probability_matrix[i][v] = 1.0 / self.M 
 
 
     def calculate_feedback(self, guess, actual):
@@ -67,7 +126,7 @@ class EntropySolver:
             # HC decisions are random (random pair swaps), so just restarting is enough.
             
             # --- Hill Climbing Core ---
-            max_steps = 100
+            max_steps = 20  # Reduced from 100 for speed
             success_here = False
             
             # Check Initial Energy
@@ -121,7 +180,7 @@ class EntropySolver:
             found_candidates.add(tuple(current))
             
             # 3. Explore Neighborhood (Crawling)
-            explore_steps = 50
+            explore_steps = 10 # Reduced from 50 for speed
             temp_curr = list(current)
             
             # Inherit stats from the search? 
@@ -241,7 +300,68 @@ class EntropySolver:
             
         return tuple(perm)
 
-    def generate_consistent_sample(self, size=500):
+    def _generate_probabilistic_seed_with_history(self, strategy='entropy'):
+        """
+        Generate a random permutation based on the self.probability_matrix.
+        Uses sampling without replacement.
+        strategy: 'random' (random order) or 'entropy' (fill low entropy positions first).
+        """
+        perm = [0] * self.M
+        available = set(self.digits)
+        indices = list(range(self.M))
+        
+        if strategy == 'entropy':
+            # Calculate entropy for each position
+            position_entropy = []
+            for i in indices:
+                # Get probabilities for this position (ignore index 0)
+                probs = self.probability_matrix[i][1:]
+                # Normalize just in case, though they should be
+                total = sum(probs)
+                if total > 0:
+                    probs = [p/total for p in probs]
+                
+                ent = 0
+                for p in probs:
+                    if p > 0:
+                        ent -= p * math.log2(p)
+                position_entropy.append((ent, i))
+            
+            # Sort indices by entropy (ascending) -> Fill most confident first
+            position_entropy.sort(key=lambda x: x[0])
+            indices = [x[1] for x in position_entropy]
+        else:
+            # Random order
+            random.shuffle(indices)
+        
+        # Temp copy of matrix to modify (re-normalize) as we pick
+        # Actually, we just need to mask used columns.
+        
+        for i in indices:
+            # Current weights for this position from matrix
+            weights = []
+            candidates = list(available)
+            
+            for val in candidates:
+                w = self.probability_matrix[i][val]
+                weights.append(w)
+            
+            # Normalize weights for random.choices (not strictly needed, but good for stability)
+            total_w = sum(weights)
+            if total_w > 0:
+                weights = [w / total_w for w in weights]
+            else:
+                weights = [1.0 / len(weights)] * len(weights)
+                
+            # Pick one
+            chosen = random.choices(candidates, weights=weights, k=1)[0]
+            perm[i] = chosen
+            available.remove(chosen)
+            
+        return tuple(perm)
+
+
+    def generate_consistent_sample(self, size=100):
         """
         Generate a random sample of consistent candidates.
         Uses previous sample as seeds and Probabilistic Seeding for new seeds.
@@ -279,22 +399,22 @@ class EntropySolver:
         newly_found_count = 0
         
         # Hard Limit on attempts to prevent infinite hanging
-        # 100,000 is too high. 20,000 is safer (~5-10 seconds max).
-        limit = 20000 
+        # Reduced from 20000 to 1000 for user request (speed)
+        limit = 1000 
         
         while len(samples) < size and attempts < limit:
             attempts += 1
             
             # If we have enough "new" samples, use them to learn the distribution
             # Otherwise random.
-            if len(samples) >= 20:
-                # Use current valid samples to generate smart seeds
+            if len(samples) >= 10:
+                # Use current valid samples to generate smart seeds (using cluster analysis of current batch)
                 start_tuple = self._generate_probabilistic_seed(list(samples), perturbation=0.2)
-            elif attempts > 1000 and self.current_sample:
-                 # If we are stuck finding new ones, maybe use old structure?
-                 start_tuple = self._generate_probabilistic_seed(self.current_sample, perturbation=0.5)
+            elif self.history:
+                 # Use global history probability matrix
+                 start_tuple = self._generate_probabilistic_seed_with_history()
             else:
-                 # Standard Random
+                 # First round uniform random
                  p = list(self.digits)
                  random.shuffle(p)
                  start_tuple = tuple(p)
@@ -402,7 +522,20 @@ class EntropySolver:
             
             for guess in guess_pool:
                 exp_ent, outcomes = self.get_distribution_and_expected_entropy(guess, self.candidates)
-                if exp_ent < min_expected_entropy:
+                
+                # Comparison Logic with Tie-Breaking
+                is_better = False
+                if exp_ent < min_expected_entropy - 1e-9:
+                    is_better = True
+                elif abs(exp_ent - min_expected_entropy) < 1e-9:
+                    # Tie: Compare Max Feedback
+                    max_fb_new = max(o['feedback'] for o in outcomes) if outcomes else -1
+                    max_fb_curr = max(o['feedback'] for o in best_outcomes) if best_outcomes else -1
+                    
+                    if max_fb_new > max_fb_curr:
+                         is_better = True
+
+                if is_better:
                     min_expected_entropy = exp_ent
                     best_guess = guess
                     best_outcomes = outcomes
@@ -411,6 +544,15 @@ class EntropySolver:
 
         # --- Implicit Mode ---
         else:
+            # 0. Initial Random Phase
+            # Optimization: First M/2 guesses are random to gather entropy fast
+            if len(self.history) < self.M//2:
+                print(f"Initial Random Phase ({len(self.history) + 1}/{self.M//2}).")
+                p = list(self.digits)
+                random.shuffle(p)
+                self.last_guess_was_random = True
+                return tuple(p), 0.0, []
+
             # 1. First move shortcut
             if not self.history:
                 first_guess = tuple(self.digits)
@@ -426,9 +568,18 @@ class EntropySolver:
             times = 0
             while not sample_candidates:
                 if times > 0:
+                    if random.random() < 0.5:
+                        print(f"Attempting Random Probe.")
+                        p = list(self.digits)
+                        random.shuffle(p)
+                        self.last_guess_was_random = True
+                        # Return immediately with dummy stats
+                        return tuple(p), 0.0, []
                     print(f"Struggling to generate sample... ({times})")
-                sample_candidates = self.generate_consistent_sample(size=400)
+                sample_candidates = self.generate_consistent_sample(size=100)
                 times += 1
+            
+            self.last_guess_was_random = False
 
             # 3. Choose Guess Pool
             # Best guesses usually are consistent candidates, or split the space well.
@@ -463,7 +614,20 @@ class EntropySolver:
             for guess in guess_pool:
                 # Evaluate against the SAMPLE
                 exp_ent, outcomes = self.get_distribution_and_expected_entropy(guess, sample_candidates)
-                if exp_ent < min_expected_entropy:
+                
+                # Comparison Logic with Tie-Breaking
+                is_better = False
+                if exp_ent < min_expected_entropy - 1e-9:
+                    is_better = True
+                elif abs(exp_ent - min_expected_entropy) < 1e-9:
+                    # Tie: Compare Max Feedback
+                    max_fb_new = max(o['feedback'] for o in outcomes) if outcomes else -1
+                    max_fb_curr = max(o['feedback'] for o in best_outcomes) if best_outcomes else -1
+                    
+                    if max_fb_new > max_fb_curr:
+                         is_better = True
+                             
+                if is_better:
                     min_expected_entropy = exp_ent
                     best_guess = guess
                     best_outcomes = outcomes
@@ -479,6 +643,9 @@ class EntropySolver:
         else:
             # Implicit: Just update history
             self.history.append({'guess': guess, 'feedback': feedback})
+            # Update Probability Matrix ONLY if the last guess was a random probe
+            if self.last_guess_was_random:
+                self.update_probability_matrix(guess, feedback)
 
 def format_guess(guess):
     return " ".join(map(str, guess))
@@ -500,6 +667,8 @@ def main():
             'M': M,
             'history': []
         }
+        if solver.mode == 'implicit':
+            state['last_guess_was_random'] = False
         
         if solver.mode == 'memory':
             state['candidates'] = solver.candidates
@@ -513,6 +682,10 @@ def main():
             state['sample'] = [list(c) for c in solver.current_sample]
             
             state['sample'] = [list(c) for c in solver.current_sample]
+            
+            # Save Probability Matrix
+            if hasattr(solver, 'probability_matrix'):
+                state['prob_matrix'] = solver.probability_matrix
 
         with open(state_file, 'w') as f:
             json.dump(state, f)
@@ -568,6 +741,11 @@ def main():
 
         if 'sample' in state:
             solver.current_sample = [tuple(c) for c in state['sample']]
+            
+        if 'prob_matrix' in state:
+            solver.probability_matrix = state['prob_matrix']
+            
+        solver.last_guess_was_random = state.get('last_guess_was_random', False)
 
 
         
@@ -611,6 +789,11 @@ def main():
             if solver.current_sample:
                 state['sample'] = [list(c) for c in solver.current_sample]
             
+            if hasattr(solver, 'probability_matrix'):
+                state['prob_matrix'] = solver.probability_matrix
+            
+            state['last_guess_was_random'] = solver.last_guess_was_random
+
             json.dump(state, f)
 
         # Check for Solution (Memory Mode)
