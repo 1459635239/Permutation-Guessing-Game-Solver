@@ -300,12 +300,96 @@ class EntropySolver:
             
         return tuple(perm)
 
+    def _sinkhorn_balance(self, matrix, iterations=20, epsilon=1e-8):
+        """
+        Perform Sinkhorn-Knopp algorithm to approximate a doubly stochastic matrix.
+        matrix: A square 2D list (or numpy-like) of non-negative floats.
+        Returns a new matrix that is roughly doubly stochastic.
+        """
+        # Deep copy to avoid modifying original
+        R = len(matrix)
+        C = len(matrix[0])
+        M = [row[:] for row in matrix]
+        
+        for _ in range(iterations):
+            # Row normalization
+            for r in range(R):
+                row_sum = sum(M[r])
+                if row_sum > epsilon:
+                    factor = 1.0 / row_sum
+                    for c in range(C):
+                        M[r][c] *= factor
+            
+            # Column normalization
+            for c in range(C):
+                col_sum = sum(M[r][c] for r in range(R))
+                if col_sum > epsilon:
+                    factor = 1.0 / col_sum
+                    for r in range(R):
+                        M[r][c] *= factor
+                        
+        return M
+
     def _generate_probabilistic_seed_with_history(self, strategy='entropy'):
         """
         Generate a random permutation based on the self.probability_matrix.
         Uses sampling without replacement.
-        strategy: 'random' (random order) or 'entropy' (fill low entropy positions first).
+        strategy: 'random', 'entropy', or 'sinkhorn'.
         """
+        if strategy == 'sinkhorn':
+            # 1. Extract the current M x M weight matrix (ignore col 0)
+            W = []
+            for r in range(self.M):
+                W.append(self.probability_matrix[r][1:])
+                
+            perm = [0] * self.M
+            rows = list(range(self.M)) # Actual position indices
+            cols = list(range(self.M)) # Actual value indices (0..M-1 representing 1..M)
+            
+            # Sequential Sampling
+            for _ in range(self.M):
+                # Construct Submatrix from W for remaining rows/cols
+                # We map current submatrix indices back to W indices
+                sub_W = []
+                for r_idx in rows:
+                    sub_row = []
+                    for c_idx in cols:
+                        sub_row.append(W[r_idx][c_idx])
+                    sub_W.append(sub_row)
+                
+                # Sinkhorn Balance this submatrix
+                S = self._sinkhorn_balance(sub_W, iterations=10)
+                
+                # We always fill the 'first' available position in our list (rows[0])
+                # to keep it simple. (Could also Sort by entropy here!)
+                # Let's stick to sequential for Sinkhorn as described.
+                
+                # Probability distribution for rows[0] is S[0]
+                probs = S[0]
+                
+                # Normalize just in case
+                total = sum(probs)
+                if total <= 0:
+                    probs = [1.0/len(probs)] * len(probs)
+                else:
+                    probs = [p/total for p in probs]
+                    
+                # Sample
+                k = random.choices(range(len(probs)), weights=probs, k=1)[0]
+                
+                # k corresponds to cols[k]
+                val_idx = cols[k]
+                actual_val = val_idx + 1 # 1-based value
+                pos_idx = rows[0]
+                
+                perm[pos_idx] = actual_val
+                
+                # "Delete" row and col
+                rows.pop(0) # We filled the first available row
+                cols.pop(k) # We used the k-th available column
+                
+            return tuple(perm)
+
         perm = [0] * self.M
         available = set(self.digits)
         indices = list(range(self.M))
@@ -412,7 +496,12 @@ class EntropySolver:
                 start_tuple = self._generate_probabilistic_seed(list(samples), perturbation=0.2)
             elif self.history:
                  # Use global history probability matrix
-                 start_tuple = self._generate_probabilistic_seed_with_history()
+                 # Use Sinkhorn for better global consistency, or entropy for confidence?
+                 # User requested Sinkhorn logic. Let's use it as default for history-based generation
+                 # or mix it up.
+                 # Let's use 'sinkhorn' if we have enough history to make it meaningful, 
+                 # otherwise 'entropy'. Actually Sinkhorn is robust.
+                 start_tuple = self._generate_probabilistic_seed_with_history(strategy='sinkhorn')
             else:
                  # First round uniform random
                  p = list(self.digits)

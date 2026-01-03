@@ -2,13 +2,21 @@ import random
 import math
 import sys
 from entropy_solver import EntropySolver, format_guess
+from prob_solver import ProbSolver
 
 class AutoPlayer:
-    def __init__(self, M=5):
+    def __init__(self, M=5, use_prob_solver=False):
         self.M = M
         self.digits = list(range(1, M + 1))
         self.secret = tuple(random.sample(self.digits, M))
-        self.solver = EntropySolver(M)
+        if use_prob_solver:
+            print("[AutoPlayer] Using ProbSolver (Pure Sinkhorn/Matrix).")
+            self.solver = ProbSolver(M)
+            # ProbSolver simulates 'implicit' mode behavior
+            self.solver.mode = 'implicit' 
+        else:
+            print("[AutoPlayer] Using EntropySolver (HC+Optimization).")
+            self.solver = EntropySolver(M)
         self.guesses = 0
         
     def play(self):
@@ -72,10 +80,17 @@ class AutoPlayer:
                 break
 
 if __name__ == "__main__":
-    try:
-        M = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    except ValueError:
-        M = 5
+    M = 5
+    use_prob = False
     
-    player = AutoPlayer(M)
+    for arg in sys.argv[1:]:
+        if arg == '--prob':
+            use_prob = True
+        else:
+            try:
+                M = int(arg)
+            except ValueError:
+                pass
+    
+    player = AutoPlayer(M, use_prob_solver=use_prob)
     player.play()
