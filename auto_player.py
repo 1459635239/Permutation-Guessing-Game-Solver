@@ -1,26 +1,82 @@
+import sys
 import random
 import math
-import sys
-from entropy_solver import EntropySolver, format_guess
-from prob_solver import ProbSolver
+import time
+
+# ==========================================
+# 导入各个 Solver
+# 请确保 logical_solver.py, prob_solver.py, entropy_solver.py 
+# 和本文件在同一目录下
+# ==========================================
+
+try:
+    from logical_solver import LogicalSolver
+except ImportError:
+    LogicalSolver = None
+
+try:
+    from prob_solver import ProbSolver
+except ImportError:
+    ProbSolver = None
+
+try:
+    from entropy_solver import EntropySolver
+except ImportError:
+    EntropySolver = None
+
+# ==========================================
+# 辅助函数
+# ==========================================
+
+def format_guess(guess):
+    """将元组或列表格式化为字符串，如 (1, 2, 3) -> '1 2 3'"""
+    return " ".join(map(str, guess))
+
+def calculate_feedback(guess, secret):
+    """计算猜测和秘密之间的匹配数 (位置和数值都相同)"""
+    return sum(1 for g, s in zip(guess, secret) if g == s)
+
+# ==========================================
+# AutoPlayer 主类
+# ==========================================
 
 class AutoPlayer:
-    def __init__(self, M=5, use_prob_solver=False):
+    def __init__(self, M=5, solver_type='logic'):
         self.M = M
+        self.solver_type = solver_type
         self.digits = list(range(1, M + 1))
-        self.secret = tuple(random.sample(self.digits, M))
-        if use_prob_solver:
-            print("[AutoPlayer] Using ProbSolver (Pure Sinkhorn/Matrix).")
-            self.solver = ProbSolver(M)
-            # ProbSolver simulates 'implicit' mode behavior
-            self.solver.mode = 'implicit' 
-        else:
-            print("[AutoPlayer] Using EntropySolver (HC+Optimization).")
-            self.solver = EntropySolver(M)
-        self.guesses = 0
         
+        # 1. 生成秘密排列 (答案)
+        self.secret = tuple(random.sample(self.digits, M))
+        
+        # 2. 初始化对应的 Solver
+        print(f"\n[AutoPlayer] Initializing Game (M={M})...")
+        
+        if solver_type == 'logic':
+            if LogicalSolver is None:
+                raise ImportError("Missing 'logical_solver.py'. Cannot run logic mode.")
+            print("[AutoPlayer] Mode: LogicalSolver (Step-by-Step Logic + Pruning)")
+            self.solver = LogicalSolver(M)
+            
+        elif solver_type == 'prob':
+            if ProbSolver is None:
+                raise ImportError("Missing 'prob_solver.py'. Cannot run prob mode.")
+            print("[AutoPlayer] Mode: ProbSolver (Sinkhorn Matrix + Gradient Descent)")
+            self.solver = ProbSolver(M)
+            
+        elif solver_type == 'entropy':
+            if EntropySolver is None:
+                raise ImportError("Missing 'entropy_solver.py'. Cannot run entropy mode.")
+            print("[AutoPlayer] Mode: EntropySolver (Full Permutation List + Max Entropy)")
+            self.solver = EntropySolver(M)
+            
+        else:
+            raise ValueError(f"Unknown solver type: {solver_type}")
+
+        self.guesses = 0
+        self.start_time = time.time()
+
     def play(self):
-        print(f"Game Start! M={self.M}")
         print(f"Secret Permutation (Hidden): {format_guess(self.secret)}")
         print("=" * 60)
         
@@ -28,69 +84,96 @@ class AutoPlayer:
             self.guesses += 1
             print(f"\n--- Round {self.guesses} ---")
             
-            # 1. Report current state (before guess)
-            if self.solver.mode == 'memory':
-                current_candidates_count = len(self.solver.candidates)
-                current_entropy = math.log2(current_candidates_count) if current_candidates_count > 0 else 0
-                print(f"Current remaining states: {current_candidates_count}")
-                print(f"Current Entropy: {current_entropy:.4f} bits")
-                
-                if current_candidates_count == 1:
-                    guess = self.solver.candidates[0]
-                    exp_entropy = 0
-                    outcomes = []
-                    print("Only one candidate remaining. Guessing it directly.")
-                    # Skip verify step logic below, assume this is the guess
-                else:
-                    guess, exp_entropy, outcomes = self.solver.find_best_guess()
-            else:
-                # Implicit Mode
-                print(f"Current remaining states: (Implicit - Approx {math.factorial(self.M)} initial)")
-                print(f"Current Entropy: (Unknown)")
+            # --- 1. 获取 Solver 的最佳猜测 ---
+            # 为了兼容性，所有的 Solver 的 find_best_guess 都应返回 (guess, entropy, outcomes)
+            # 对于 Logic 和 Prob Solver，entropy 和 outcomes 可以是 0 和 []
+            try:
                 guess, exp_entropy, outcomes = self.solver.find_best_guess()
-                
-            if guess is None:
-                print("Error: Solver could not find a valid guess (Implicit mode failed to sample?).")
+            except Exception as e:
+                print(f"Error calling solver: {e}")
                 break
 
+            if guess is None:
+                print("Error: Solver gave up (returned None).")
+                break
+
+            # --- 2. 打印猜测信息 ---
             print(f"Best Guess: {format_guess(guess)}")
-            if outcomes:
-                print(f"Expected New Entropy (Sampled): {exp_entropy:.4f} bits")
-                print("\nPredicted Outcomes:")
-                print(f"{'Matches':<10} | {'Prob':<10} | {'New Count':<10} | {'New Entropy'}")
-                print("-" * 55)
-                for out in outcomes:
-                    print(f"{out['feedback']:<10} | {out['probability']:.4f}     | {out['new_candidate_count']:<10} | {out['outcome_entropy']:.4f}")
             
-            # 3. Calculate actual feedback
-            actual_matches = self.solver.calculate_feedback(guess, self.secret)
+            # 如果 Solver 返回了预测详情（通常是 EntropySolver），打印表格
+            if outcomes and len(outcomes) > 0:
+                print(f"Expected Entropy: {exp_entropy:.4f} bits")
+                print("\nPredicted Outcomes (Top 5):")
+                print(f"{'Matches':<10} | {'Prob':<10} | {'New Count':<10} | {'Info Gain'}")
+                print("-" * 55)
+                # 只打印前5个可能的结果以节省屏幕空间
+                for out in outcomes[:5]:
+                    p = out.get('probability', 0)
+                    nc = out.get('new_candidate_count', 0)
+                    ie = out.get('outcome_entropy', 0)
+                    fb = out.get('feedback', '?')
+                    print(f"{fb:<10} | {p:.4f}     | {nc:<10} | {ie:.4f}")
+                if len(outcomes) > 5:
+                    print("... (others omitted)")
+            
+            # --- 3. 计算实际反馈 (Oracle) ---
+            actual_matches = calculate_feedback(guess, self.secret)
             print(f"\n>> Actual Feedback: {actual_matches} matches")
             
-            # 4. Check potential win
+            # --- 4. 判断胜负 ---
             if guess == self.secret or actual_matches == self.M:
+                end_time = time.time()
+                duration = end_time - self.start_time
                 print("=" * 60)
-                print(f"SUCCESS! Found the secret {format_guess(self.secret)} in {self.guesses} guesses.")
+                print(f"SUCCESS! Found {format_guess(self.secret)}")
+                print(f"Total Guesses: {self.guesses}")
+                print(f"Time Elapsed:  {duration:.2f} seconds")
+                print("=" * 60)
                 break
             
-            # 5. Update solver
+            # --- 5. 将反馈回传给 Solver ---
+            # Solver 根据这个反馈更新内部状态（剪枝、更新矩阵等）
             self.solver.filter_candidates(guess, actual_matches)
             
-            if self.solver.mode == 'memory' and not self.solver.candidates:
-                print("Error: No candidates left! The solver logic or feedback calculation is flawed.")
+            # 安全检查：防止死循环
+            if self.guesses > 1000000:
+                print("Failure: Exceeded maximum guess limit.")
                 break
 
 if __name__ == "__main__":
+    # 默认配置
     M = 5
-    use_prob = False
+    solver_mode = 'logic' # 默认使用最新的逻辑求解器
     
-    for arg in sys.argv[1:]:
-        if arg == '--prob':
-            use_prob = True
-        else:
-            try:
-                M = int(arg)
-            except ValueError:
-                pass
+    # 简单的命令行参数解析
+    args = sys.argv[1:]
     
-    player = AutoPlayer(M, use_prob_solver=use_prob)
-    player.play()
+    if '--prob' in args:
+        solver_mode = 'prob'
+        args.remove('--prob')
+    elif '--entropy' in args:
+        solver_mode = 'entropy'
+        args.remove('--entropy')
+    elif '--logic' in args:
+        solver_mode = 'logic'
+        args.remove('--logic')
+        
+    # 如果还有参数，尝试解析为 M
+    if args:
+        try:
+            M = int(args[0])
+        except ValueError:
+            print(f"Invalid M value: {args[0]}, using default 5")
+
+    # 运行
+    try:
+        player = AutoPlayer(M, solver_type=solver_mode)
+        player.play()
+    except ImportError as e:
+        print(f"\nCritical Error: {e}")
+        print("Please ensure you have the corresponding solver file:")
+        print("  --logic   -> logical_solver.py")
+        print("  --prob    -> prob_solver.py")
+        print("  --entropy -> entropy_solver.py")
+    except Exception as e:
+        print(f"\nAn unexpected error occurred: {e}")

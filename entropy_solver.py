@@ -608,10 +608,10 @@ class EntropySolver:
                 guess_pool.extend(random.sample(self.candidates, MAX_GUESSABLE))
             
             guess_pool = list(set(guess_pool))
-            
+            #print("candidates: ", self.candidates)
             for guess in guess_pool:
                 exp_ent, outcomes = self.get_distribution_and_expected_entropy(guess, self.candidates)
-                
+                #print("guess: ", guess, "exp_ent: ", exp_ent, "outcomes: ", outcomes)
                 # Comparison Logic with Tie-Breaking
                 is_better = False
                 if exp_ent < min_expected_entropy - 1e-9:
